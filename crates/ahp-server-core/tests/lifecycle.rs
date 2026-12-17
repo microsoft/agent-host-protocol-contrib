@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ahp_server_core::{
-    AgentProfile, CoreConfig, CoreHost, HostStore, MemoryHostStore, ProfileError, ProfileFuture,
-    SnapshotRequest, WorkspaceAgentProfile,
+    AgentProfile, CoreConfig, CoreHost, HostStore, MemoryHostStore, ModelCatalog, ProfileError,
+    ProfileFuture, SnapshotRequest, WorkspaceAgentProfile,
 };
 use ahp_types::common::Uri;
 use ahp_types::state::SnapshotState;
@@ -38,8 +38,8 @@ impl FakeModel {
 }
 
 impl AgentModel for FakeModel {
-    fn model_name(&self) -> &str {
-        "fake-model"
+    fn default_model(&self) -> Option<&str> {
+        Some("fake-model")
     }
 
     fn stream<'a>(&'a self, _: &'a ModelRequest) -> ModelRequestFuture<'a> {
@@ -152,6 +152,42 @@ async fn response(peer: &mut ahp_server_core::CorePeer, id: u64) {
     }
 }
 
+#[tokio::test]
+async fn initialize_negotiates_compatible_versions_and_rejects_malformed_offers() {
+    let (host, _) = host(Vec::new(), 128);
+    for (versions, expected) in [
+        (json!(["0.9.0", "1.0.0"]), Some("1.0.0")),
+        (json!(["1.0.0", "1.2.3", "1.1.9", "2.0.0"]), Some("1.2.3")),
+        (json!(["0.9.7", "0.10.0"]), Some("0.9.7")),
+        (json!(["1.0.0", "invalid"]), None),
+        (json!(["01.0.0"]), None),
+        (json!(["1.0.0", 1]), None),
+    ] {
+        let mut peer = host.open_peer().await;
+        message(
+            &host,
+            peer.id(),
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {
+                    "channel": "ahp-root://", "clientId": "negotiation-test",
+                    "protocolVersions": versions,
+                }
+            }),
+        )
+        .await;
+        let reply = next(&mut peer).await;
+        if let Some(version) = expected {
+            assert_eq!(reply["result"]["protocolVersion"], version);
+        } else {
+            assert_eq!(
+                reply["error"]["code"],
+                ahp_types::errors::json_rpc_error_codes::INVALID_PARAMS
+            );
+        }
+    }
+}
+
 async fn initialized_session(
     host: &CoreHost,
     store: &MemoryHostStore,
@@ -159,7 +195,7 @@ async fn initialized_session(
 ) -> String {
     message(host, peer.id(), json!({
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": { "channel": "ahp-root://", "clientId": "client", "protocolVersions": ["0.8.0"], "initialSubscriptions": ["ahp-root://"] }
+        "params": { "channel": "ahp-root://", "clientId": "client", "protocolVersions": ["1.0.0"], "initialSubscriptions": ["ahp-root://"] }
     })).await;
     response(peer, 1).await;
     message(
@@ -175,7 +211,7 @@ async fn initialized_session(
     let snapshot = store
         .snapshot(SnapshotRequest {
             channel: "ahp-session:/test".into(),
-            model_name: "fake".into(),
+            model_catalog: ModelCatalog::single("fake"),
             server_tools: Vec::new(),
         })
         .expect("session snapshot");
@@ -284,6 +320,10 @@ async fn duplicate_id_from_later_model_round_errors_and_clears_active_turn() {
     for _ in 0..24 {
         let frame = next(&mut peer).await;
         if frame.pointer("/params/action/type").and_then(Value::as_str) == Some("chat/error") {
+            assert_eq!(
+                frame.pointer("/params/action/part/kind"),
+                Some(&Value::String("error".into()))
+            );
             saw_error = true;
             break;
         }
@@ -292,7 +332,7 @@ async fn duplicate_id_from_later_model_round_errors_and_clears_active_turn() {
     let snapshot = store
         .snapshot(SnapshotRequest {
             channel: chat,
-            model_name: "fake".into(),
+            model_catalog: ModelCatalog::single("fake"),
             server_tools: Vec::new(),
         })
         .expect("chat snapshot");
@@ -306,6 +346,14 @@ async fn duplicate_id_from_later_model_round_errors_and_clears_active_turn() {
         chat.turns.last().expect("terminal turn").state,
         ahp_types::state::TurnState::Error
     );
+    assert!(matches!(
+        chat.turns
+            .last()
+            .expect("terminal turn")
+            .response_parts
+            .last(),
+        Some(ahp_types::state::ResponsePart::Error(_))
+    ));
 }
 
 #[tokio::test]
@@ -385,7 +433,7 @@ async fn cancellation_terminalizes_a_quiescent_stream() {
     let snapshot = store
         .snapshot(SnapshotRequest {
             channel: chat,
-            model_name: "fake".into(),
+            model_catalog: ModelCatalog::single("fake"),
             server_tools: Vec::new(),
         })
         .expect("chat snapshot");
@@ -413,3 +461,12 @@ async fn shutdown_and_wait_drains_a_pending_turn_without_polling() {
     let drained = timeout(Duration::from_secs(1), host.shutdown_and_wait()).await;
     assert!(matches!(drained, Ok(Ok(()))));
 }
+
+#[path = "lifecycle/session_state.rs"]
+mod session_state;
+
+#[path = "lifecycle/chat_state.rs"]
+mod chat_state;
+
+#[path = "lifecycle/client_tools.rs"]
+mod client_tools;

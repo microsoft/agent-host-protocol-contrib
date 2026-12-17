@@ -1,15 +1,15 @@
 //! Active-turn creation and text delta transitions.
 
 use ahp_server_core::{CommittedTransition, StartedTurn, StoreConflict, StoreError, TurnStart};
-use ahp_types::actions::{ChatDeltaAction, ChatResponsePartAction, StateAction};
+use ahp_types::actions::{ChatDraftChangedAction, ChatResponsePartAction, StateAction};
 use ahp_types::state::{MarkdownResponsePart, ResponsePart};
 
 use crate::replay::{Draft, TransitionWork};
 use crate::sessions::{load_session, write_chat};
-use crate::types::{now_millis, now_rfc3339, response_part_id, ActiveRecord};
+use crate::types::{now_millis, response_part_id, ActiveRecord};
 use crate::RedbHostStore;
 
-use super::{active_mut, owned_chat, summary_draft};
+use super::{owned_chat, summary_draft};
 
 impl RedbHostStore {
     pub(crate) fn start_turn_transition(
@@ -23,95 +23,119 @@ impl RedbHostStore {
             }
             let session = load_session(write, &chat.session_uri)?
                 .ok_or_else(|| StoreConflict::UnknownChannel(chat.session_uri.clone()))?;
+            let pinned = request.action.queued_message_id.as_ref().and_then(|id| {
+                chat.pending.entries.iter().find(|entry| {
+                    entry.id == *id
+                        && entry.message.attachments == request.action.message.attachments
+                })?;
+                chat.pending.queued_attachments.get(id).cloned()
+            });
+            let attachment_context = match pinned {
+                Some(context) => context,
+                None => ahp_server_core::materialize_attachments(&request.action.message, |uri| {
+                    let source = owned_chat(write, uri)?;
+                    Ok(source.turns.iter().map(crate::types::turn).collect())
+                })?,
+            };
+            chat.materialized_attachments
+                .retain(|id, _| chat.turns.iter().any(|turn| turn.id == *id));
+            chat.materialized_attachments
+                .insert(request.action.turn_id.clone(), attachment_context);
+            let client_tools = ahp_server_core::client_tools(
+                &session.active_clients,
+                request
+                    .origin
+                    .as_ref()
+                    .map(|origin| origin.client_id.as_str()),
+            );
+            let model_selection = request
+                .action
+                .message
+                .model
+                .clone()
+                .or_else(|| chat.draft.as_ref().and_then(|draft| draft.model.clone()))
+                .or(session.model_selection.clone())
+                .or(request.legacy_default_selection)
+                .ok_or_else(|| StoreConflict::MissingModelSelection(session.uri.clone()))?;
+            let history = chat.turns.iter().map(crate::types::turn).collect();
+            let model_cursor = chat.model_cursor.clone();
             let part = ResponsePart::Markdown(MarkdownResponsePart {
                 id: response_part_id(&request.action.turn_id),
                 content: String::new(),
             });
+            let mut action = request.action;
+            action.message.model = Some(model_selection.clone());
             chat.active = Some(ActiveRecord {
-                id: request.action.turn_id.clone(),
-                started_at: request.action.started_at.clone(),
+                id: action.turn_id.clone(),
+                started_at: action.started_at.clone(),
                 started_millis: now_millis(),
-                message: request.action.message.clone(),
+                message: action.message.clone(),
                 response: String::new(),
                 response_parts: vec![part.clone()],
             });
-            chat.modified_at = now_rfc3339();
+            chat.draft = None;
+            chat.modified_at = action.started_at.clone();
+            chat.status_reset = false;
+            chat.status_flags &= !ahp_types::state::SessionStatus::IsRead.bits();
+            let consumed = action
+                .queued_message_id
+                .as_deref()
+                .and_then(|id| chat.pending.consume(id));
             write_chat(write, &chat)?;
             let value = StartedTurn {
                 chat: request.chat.clone(),
-                turn_id: request.action.turn_id.clone(),
-                message: request.action.message.clone(),
+                turn_id: action.turn_id.clone(),
+                history,
+                model_cursor,
+                materialized_attachments: chat.materialized_attachments.clone(),
+                session: session.uri.clone(),
+                client_tools,
+                message: action.message.clone(),
                 workspace: session
                     .working_directories
                     .into_iter()
                     .next()
                     .unwrap_or_default(),
+                model_selection,
             };
-            Ok(TransitionWork::new(
-                value.clone(),
-                vec![
-                    Draft::action(
-                        request.chat,
-                        StateAction::ChatTurnStarted(request.action),
-                        request.origin,
-                    ),
-                    summary_draft(&chat),
-                    Draft::action(
-                        chat.uri,
-                        StateAction::ChatResponsePart(ChatResponsePartAction {
-                            turn_id: value.turn_id,
-                            part,
-                            meta: None,
-                        }),
-                        None,
-                    ),
-                ],
-            ))
-        })
-    }
-
-    pub(crate) fn append_text_transition(
-        &self,
-        chat_uri: &str,
-        turn_id: &str,
-        chunk: &str,
-    ) -> Result<CommittedTransition<()>, StoreError> {
-        if chunk.is_empty() {
-            return Err(StoreError::Backend("text deltas must not be empty".into()));
-        }
-        let (chat_uri, turn_id, chunk) =
-            (chat_uri.to_owned(), turn_id.to_owned(), chunk.to_owned());
-        self.commit_transition(move |write| {
-            let mut chat = owned_chat(write, &chat_uri)?;
-            let active = active_mut(&mut chat, &turn_id)?;
-            let part_id = response_part_id(&turn_id);
-            let markdown = active
-                .response_parts
-                .iter_mut()
-                .find_map(|part| match part {
-                    ResponsePart::Markdown(markdown) if markdown.id == part_id => Some(markdown),
-                    _ => None,
-                });
-            let markdown = markdown.ok_or_else(|| {
-                StoreError::Backend("active turn lacks its markdown response part".into())
-            })?;
-            markdown.content.push_str(&chunk);
-            active.response.push_str(&chunk);
-            chat.modified_at = now_rfc3339();
-            write_chat(write, &chat)?;
-            Ok(TransitionWork::new(
-                (),
-                vec![Draft::action(
-                    chat_uri,
-                    StateAction::ChatDelta(ChatDeltaAction {
-                        turn_id,
-                        part_id,
-                        content: chunk,
+            let mut drafts = vec![
+                Draft::action(
+                    request.chat,
+                    StateAction::ChatTurnStarted(action),
+                    request.origin.clone(),
+                ),
+                Draft::action(
+                    chat.uri.clone(),
+                    StateAction::ChatDraftChanged(ChatDraftChangedAction { draft: None }),
+                    request.origin,
+                ),
+                summary_draft(&chat),
+                Draft::action(
+                    chat.uri,
+                    StateAction::ChatResponsePart(ChatResponsePartAction {
+                        turn_id: value.turn_id.clone(),
+                        part,
                         meta: None,
                     }),
                     None,
-                )],
-            ))
+                ),
+            ];
+            if let Some(entry) = consumed {
+                drafts.insert(
+                    0,
+                    Draft::action(
+                        value.chat.clone(),
+                        StateAction::ChatPendingMessageRemoved(
+                            ahp_types::actions::ChatPendingMessageRemovedAction {
+                                kind: ahp_types::state::PendingMessageKind::Queued,
+                                id: entry.id,
+                            },
+                        ),
+                        None,
+                    ),
+                );
+            }
+            Ok(TransitionWork::new(value, drafts))
         })
     }
 }

@@ -1,11 +1,11 @@
-//! Endpoint handlers and deterministic v1/v2 response selection.
+//! Endpoint handlers and deterministic v1/v2/v3/v4 response selection.
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::chat_stream;
 use super::contract::{code, split_chunks, ContractError};
@@ -15,18 +15,35 @@ use super::response::{fixture_error, invalid_directive, invalid_request};
 use super::responses_stream;
 use super::v1::FixtureSpec;
 use super::v2::{self, V2Action, V2FixtureSpec};
+use super::{v3, v4};
 use super::{
-    FixtureState, CHAT_COMPLETION_ID, RESPONSES_ID, V2_CHAT_COMPLETION_ID, V2_RESPONSES_ID,
+    FixtureState, ObservedApi, ObservedRequest, CHAT_COMPLETION_ID, RESPONSES_ID,
+    V2_CHAT_COMPLETION_ID, V2_RESPONSES_ID,
 };
 
 pub(super) async fn chat_completions(
-    State(_state): State<FixtureState>,
+    State(state): State<FixtureState>,
     request: Result<Json<Value>, JsonRejection>,
 ) -> Response {
     let request = match parse_request(request, FixtureRequest::parse_chat) {
         Ok(request) => request,
         Err(response) => return *response,
     };
+    observe_request(&state, ObservedApi::ChatCompletions, &request);
+    if v4::has_marker(&request.last_user_content) {
+        return v2_chat_response(request);
+    }
+    if v3::has_marker(&request.last_user_content) {
+        let response = match v3::previous_response(&request) {
+            Ok(response) => response,
+            Err(error) => return contract_error(error),
+        };
+        return if request.stream {
+            chat_stream::text(CHAT_COMPLETION_ID, vec![response], 0)
+        } else {
+            nonstream::chat_text(CHAT_COMPLETION_ID, response, 0)
+        };
+    }
     if v2::has_marker(&request.last_user_content) {
         return v2_chat_response(request);
     }
@@ -63,6 +80,21 @@ pub(super) async fn responses(
         Ok(request) => request,
         Err(response) => return *response,
     };
+    observe_request(&state, ObservedApi::Responses, &request);
+    if v4::has_marker(&request.last_user_content) {
+        return v2_responses_response(request);
+    }
+    if v3::has_marker(&request.last_user_content) {
+        let response = match v3::previous_response(&request) {
+            Ok(response) => response,
+            Err(error) => return contract_error(error),
+        };
+        return if request.stream {
+            responses_stream::text(RESPONSES_ID, vec![response], 0)
+        } else {
+            nonstream::responses_text(RESPONSES_ID, response, 0)
+        };
+    }
     if v2::has_marker(&request.last_user_content) {
         return v2_responses_response(request);
     }
@@ -81,6 +113,17 @@ pub(super) async fn responses(
         );
     }
     nonstream::responses_text(RESPONSES_ID, spec.response, spec.delay_ms)
+}
+
+pub(super) async fn models() -> Json<Value> {
+    Json(json!({
+        "object": "list",
+        "data": [
+            {"id": "fixture-model", "owned_by": "ahp-test"},
+            {"id": "fixture-fast", "owned_by": "ahp-test"},
+            {"id": "fixture-reasoning", "owned_by": "ahp-test"},
+        ],
+    }))
 }
 
 fn v2_chat_response(request: FixtureRequest) -> Response {
@@ -139,6 +182,11 @@ fn v2_responses_response(request: FixtureRequest) -> Response {
 }
 
 fn v2_action(request: &FixtureRequest) -> Result<(V2Action, u64), Box<Response>> {
+    if v4::has_marker(&request.last_user_content) {
+        return v4::next_action(request)
+            .map(|action| (action, 0))
+            .map_err(|error| Box::new(contract_error(error)));
+    }
     let spec = V2FixtureSpec::parse(&request.last_user_content)
         .map_err(|error| Box::new(invalid_directive(error)))?;
     if let Err(error) = spec.validate_tools(&request.tool_names) {
@@ -168,10 +216,26 @@ fn parse_request(
     }
 }
 
+fn observe_request(state: &FixtureState, api: ObservedApi, request: &FixtureRequest) {
+    state.record_request(ObservedRequest {
+        api,
+        model: request.model.clone(),
+        reasoning_effort: request.reasoning_effort.clone(),
+    });
+}
+
 fn split_for_incremental_output(value: &str) -> Vec<String> {
     split_chunks(value, value.chars().count().clamp(1, 2))
 }
 
 fn upstream_error(status: StatusCode, message: &str) -> Response {
     fixture_error(status, code::UPSTREAM, message, "mock_upstream_error")
+}
+
+fn contract_error(error: ContractError) -> Response {
+    if matches!(error.code, code::INVALID_REQUEST | code::NO_SUITABLE_TOOL) {
+        invalid_request(error)
+    } else {
+        invalid_directive(error)
+    }
 }

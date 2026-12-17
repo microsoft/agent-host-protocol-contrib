@@ -1,6 +1,9 @@
 //! Complete in-memory [`HostStore`] implementation for embedding and tests.
 
+mod catalog;
+mod chat;
 mod lifecycle;
+mod session;
 mod state;
 mod transitions;
 
@@ -12,9 +15,9 @@ use workspace_agent_tools::ExactCommandApproval;
 
 use self::state::Data;
 use crate::store::{
-    ActionReplay, CommittedTransition, CreateChat, CreateSession, CreatedSession, DisposedSession,
-    FinishTurn, HostStore, MarkSessionReady, SnapshotRequest, StartedTurn, StoreConflict,
-    StoreError, ToolCallTransition, TurnStart,
+    ActionReplay, ChangeDraft, CommittedTransition, CreateChat, CreateSession, CreatedSession,
+    DisposedSession, FinishTurn, HostStore, MarkSessionReady, SnapshotRequest, StartedTurn,
+    StoreConflict, StoreError, ToolCallTransition, TurnStart, UpdateSessionConfig,
 };
 
 const REPLAY_LIMIT: usize = 2_048;
@@ -48,12 +51,13 @@ impl MemoryHostStore {
             .lock()
             .map_err(|_| StoreError::Backend("memory store mutex is poisoned".into()))?;
         let mut candidate = data.clone();
-        let (value, drafts) = operation(&mut candidate)?;
+        let (value, mut drafts) = operation(&mut candidate)?;
         if drafts.is_empty() {
             return Err(StoreError::Backend(
                 "state transition must contain an action envelope".into(),
             ));
         }
+        candidate.reconcile_catalogs(&data, &mut drafts);
         let envelopes = candidate.commit(drafts)?;
         *data = candidate;
         Ok(CommittedTransition { envelopes, value })
@@ -72,6 +76,62 @@ impl MemoryHostStore {
 }
 
 impl HostStore for MemoryHostStore {
+    fn change_client_tool(
+        &self,
+        request: crate::ChangeClientTool,
+    ) -> Result<CommittedTransition<()>, StoreError> {
+        self.transact(move |data| {
+            request.apply(data.tool_state_mut(
+                &request.chat,
+                &request.turn_id,
+                &request.tool_call_id,
+            )?)?;
+            Ok((
+                (),
+                vec![Draft::action(
+                    request.chat.clone(),
+                    request.action(),
+                    request.origin.clone(),
+                )],
+            ))
+        })
+    }
+
+    fn pending_messages(&self, chat: &str) -> Result<crate::PendingMessages, StoreError> {
+        self.read(|data| Ok(data.chat(chat)?.pending.clone()))
+    }
+
+    fn change_chat(
+        &self,
+        request: crate::ChangeChat,
+    ) -> Result<CommittedTransition<()>, StoreError> {
+        chat::change_chat(self, request)
+    }
+
+    fn change_session(
+        &self,
+        request: crate::store::ChangeSession,
+    ) -> Result<CommittedTransition<()>, StoreError> {
+        session::change_session(self, request)
+    }
+
+    fn publish_resource_change(
+        &self,
+        channel: String,
+        action: ahp_types::actions::ResourceWatchChangedAction,
+    ) -> Result<CommittedTransition<()>, StoreError> {
+        self.transact(move |_| {
+            Ok((
+                (),
+                vec![Draft::action(
+                    channel,
+                    StateAction::ResourceWatchChanged(action),
+                    None,
+                )],
+            ))
+        })
+    }
+
     fn server_sequence(&self) -> Result<i64, StoreError> {
         self.read(|data| {
             i64::try_from(data.server_seq)
@@ -120,6 +180,24 @@ impl HostStore for MemoryHostStore {
         self.read(|data| Ok(data.session_summary(data.session(session)?)))
     }
 
+    fn model_selection_for_chat(
+        &self,
+        chat: &str,
+        legacy_default_selection: Option<&ahp_types::state::ModelSelection>,
+    ) -> Result<ahp_types::state::ModelSelection, StoreError> {
+        self.read(|data| {
+            let chat_state = data.chat(chat)?;
+            let session = data.session(&chat_state.session)?;
+            chat_state
+                .draft
+                .as_ref()
+                .and_then(|draft| draft.model.clone())
+                .or_else(|| session.model_selection.clone())
+                .or_else(|| legacy_default_selection.cloned())
+                .ok_or_else(|| StoreConflict::MissingModelSelection(session.uri.clone()).into())
+        })
+    }
+
     fn create_session(
         &self,
         request: CreateSession,
@@ -132,6 +210,17 @@ impl HostStore for MemoryHostStore {
         request: MarkSessionReady,
     ) -> Result<CommittedTransition<()>, StoreError> {
         lifecycle::mark_session_ready(self, request)
+    }
+
+    fn update_session_config(
+        &self,
+        request: UpdateSessionConfig,
+    ) -> Result<CommittedTransition<()>, StoreError> {
+        lifecycle::update_session_config(self, request)
+    }
+
+    fn change_draft(&self, request: ChangeDraft) -> Result<CommittedTransition<()>, StoreError> {
+        transitions::change_draft(self, request)
     }
 
     fn create_chat(
@@ -155,13 +244,23 @@ impl HostStore for MemoryHostStore {
         transitions::start_turn(self, request)
     }
 
+    fn append_response_part(
+        &self,
+        chat: &str,
+        turn_id: &str,
+        part: ahp_types::state::ResponsePart,
+    ) -> Result<CommittedTransition<()>, StoreError> {
+        transitions::append_response_part(self, chat, turn_id, part)
+    }
+
     fn append_text(
         &self,
         chat: &str,
         turn_id: &str,
+        part_id: &str,
         chunk: &str,
     ) -> Result<CommittedTransition<()>, StoreError> {
-        transitions::append_text(self, chat, turn_id, chunk)
+        transitions::append_text(self, chat, turn_id, part_id, chunk)
     }
 
     fn start_tool(

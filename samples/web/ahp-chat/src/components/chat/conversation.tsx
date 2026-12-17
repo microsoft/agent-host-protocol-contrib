@@ -2,7 +2,7 @@ import { Bot, CircleAlert, UserRound } from "lucide-react"
 
 import { ResponsePartKind, type URI } from "@microsoft/agent-host-protocol"
 
-import type { ChatView } from "@/ahp/projection"
+import { visibleResponseParts, type ChatView } from "@/ahp/projection"
 import type { ConversationPartView, ToolConfirmationOptionView } from "@/ahp/projection-types"
 import { Bubble, BubbleContent } from "@/components/ui/bubble"
 import {
@@ -46,6 +46,13 @@ function ResponsePart({
       return <Marker variant="border"><MarkerContent>Response resource: {part.uri}</MarkerContent></Marker>
     case ResponsePartKind.InputRequest:
       return <Marker variant="border"><MarkerContent>{part.message}</MarkerContent></Marker>
+    case ResponsePartKind.Error:
+      return (
+        <Marker variant="border" className="text-destructive">
+          <MarkerIcon><CircleAlert /></MarkerIcon>
+          <MarkerContent>{part.message}</MarkerContent>
+        </Marker>
+      )
     case ResponsePartKind.ToolCall:
       return (
         <ToolCallCard
@@ -67,6 +74,7 @@ function ConversationItem({
   workspace?: URI
   onConfirmToolCall: ConversationProps["onConfirmToolCall"]
 }) {
+  const responseParts = visibleResponseParts(turn.responseParts)
   return (
     <div className="space-y-3">
       <Message align="end">
@@ -75,15 +83,21 @@ function ConversationItem({
           <Bubble align="end">
             <BubbleContent className="whitespace-pre-wrap">{turn.userText}</BubbleContent>
           </Bubble>
+          {turn.model && (
+            <p className="mt-1 text-right text-[11px] text-muted-foreground">
+              {turn.model.id}
+              {turn.model.config?.thinkingLevel !== undefined && ` · ${String(turn.model.config.thinkingLevel)}`}
+            </p>
+          )}
         </MessageContent>
       </Message>
       <Message>
         <MessageAvatar><Bot className="size-4" /></MessageAvatar>
         <MessageContent>
           <MessageHeader>Agent</MessageHeader>
-          {turn.responseParts.length ? (
+          {responseParts.length ? (
             <div className="space-y-2">
-              {turn.responseParts.map((part, index) => (
+              {responseParts.map((part, index) => (
                 <ResponsePart
                   key={part.kind === ResponsePartKind.ToolCall ? part.tool.toolCallId : `${part.kind}-${index}`}
                   part={part}
@@ -98,12 +112,6 @@ function ConversationItem({
               <BubbleContent><span className="animate-pulse text-muted-foreground">Thinking…</span></BubbleContent>
             </Bubble>
           ) : null}
-          {turn.error && (
-            <Marker variant="border" className="text-destructive">
-              <MarkerIcon><CircleAlert /></MarkerIcon>
-              <MarkerContent>{turn.error}</MarkerContent>
-            </Marker>
-          )}
         </MessageContent>
       </Message>
     </div>

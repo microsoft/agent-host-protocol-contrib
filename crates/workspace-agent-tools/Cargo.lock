@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "ahp-types"
-version = "0.8.0"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90a395e7ca732e8460c5f5f6ee70955479c1476770a50ad041076cf03ac211e2"
+checksum = "00035f650ea9aaa25c271b4abefe8870a84ea4b43f840108f888a04ada882de2"
 dependencies = [
  "serde",
  "serde_json",

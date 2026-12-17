@@ -1,7 +1,9 @@
+mod catalog;
+
 use std::path::PathBuf;
 
 use ahp_server_core::{
-    ActionReplay, CreateChat, CreateSession, FinishTurn, HostStore, MarkSessionReady,
+    ActionReplay, CreateChat, CreateSession, FinishTurn, HostStore, MarkSessionReady, ModelCatalog,
     SnapshotRequest, StoreConflict, StoreError, ToolCallTransition, TurnStart,
 };
 use ahp_types::actions::{
@@ -27,9 +29,7 @@ struct TestStore {
 
 impl TestStore {
     fn new() -> Result<Self, RedbStoreError> {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join(format!("ahp-server-redb-{}.redb", Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("ahp-server-redb-{}.redb", Uuid::new_v4()));
         Ok(Self {
             store: RedbHostStore::open(&path)?,
             path,
@@ -65,11 +65,18 @@ fn create_ready(store: &RedbHostStore) -> Result<(Uri, Uri), StoreError> {
         default_chat: chat.clone(),
         provider: "openai".into(),
         workspace: "file:///workspace".into(),
+        model_selection: Some(default_selection()),
     })?;
     store.mark_session_ready(MarkSessionReady {
         session: session.clone(),
     })?;
     Ok((session, chat))
+}
+
+fn default_selection() -> ahp_types::state::ModelSelection {
+    ModelCatalog::single("test-model")
+        .default_selection
+        .expect("single catalog has a default")
 }
 
 fn start(turn_id: &str) -> Result<ChatTurnStartedAction, serde_json::Error> {
@@ -159,7 +166,7 @@ fn ready_action(turn_id: &str, id: &str) -> StateAction {
 fn chat_state(store: &RedbHostStore, chat: Uri) -> Result<ChatState, StoreError> {
     let snapshot = store.snapshot(SnapshotRequest {
         channel: chat,
-        model_name: "test-model".into(),
+        model_catalog: ModelCatalog::single("test-model"),
         server_tools: Vec::new(),
     })?;
     match snapshot.state {
@@ -171,7 +178,7 @@ fn chat_state(store: &RedbHostStore, chat: Uri) -> Result<ChatState, StoreError>
 fn session_state(store: &RedbHostStore, session: Uri) -> Result<SessionState, StoreError> {
     let snapshot = store.snapshot(SnapshotRequest {
         channel: session,
-        model_name: "test-model".into(),
+        model_catalog: ModelCatalog::single("test-model"),
         server_tools: Vec::new(),
     })?;
     match snapshot.state {
@@ -301,13 +308,14 @@ fn catalogue_transitions_are_journaled_and_snapshots_are_typed(
         default_chat: chat.clone(),
         provider: "openai".into(),
         workspace: "file:///workspace".into(),
+        model_selection: Some(default_selection()),
     })?;
     assert_eq!(created.envelopes.len(), 2);
     assert!(matches!(
         store
             .snapshot(SnapshotRequest {
                 channel: "ahp-root://".into(),
-                model_name: "model".into(),
+                model_catalog: ModelCatalog::single("model"),
                 server_tools: Vec::new(),
             })?
             .state,
@@ -317,7 +325,7 @@ fn catalogue_transitions_are_journaled_and_snapshots_are_typed(
         store
             .snapshot(SnapshotRequest {
                 channel: session.clone(),
-                model_name: "model".into(),
+                model_catalog: ModelCatalog::single("model"),
                 server_tools: Vec::new(),
             })?
             .state,
@@ -347,11 +355,17 @@ fn catalogue_transitions_are_journaled_and_snapshots_are_typed(
         disposed.value.chats,
         vec![chat, "ahp-chat:/catalogue-extra".into()]
     );
-    assert_eq!(disposed.envelopes.len(), 1);
+    assert_eq!(disposed.envelopes.len(), 3);
+    for (event, chat) in disposed.envelopes.iter().zip(&disposed.value.chats) {
+        assert_eq!(event.channel, session);
+        assert!(
+            matches!(&event.action, StateAction::SessionChatRemoved(action) if action.chat == *chat)
+        );
+    }
     assert!(matches!(
         store.snapshot(SnapshotRequest {
             channel: session,
-            model_name: "model".into(),
+            model_catalog: ModelCatalog::single("model"),
             server_tools: Vec::new(),
         }),
         Err(StoreError::Conflict(StoreConflict::UnknownChannel(_)))
@@ -374,10 +388,11 @@ fn turn_transitions_commit_state_journal_origin_and_rejection(
         chat: chat.clone(),
         action: start("turn-1")?,
         origin: origin.clone(),
+        legacy_default_selection: Some(default_selection()),
     })?;
-    assert_eq!(started.envelopes.len(), 3);
+    assert_eq!(started.envelopes.len(), 4);
     assert_eq!(started.envelopes[0].origin, origin);
-    store.append_text(&chat, "turn-1", "Hello ")?;
+    store.append_text(&chat, "turn-1", "response-turn-1", "Hello ")?;
     store.start_tool(
         &chat,
         "turn-1",
@@ -403,6 +418,7 @@ fn turn_transitions_commit_state_journal_origin_and_rejection(
     let finished = store.finish_turn(FinishTurn::Complete {
         chat: chat.clone(),
         turn_id: "turn-1".into(),
+        model_cursor: None,
     })?;
     assert_eq!(finished.envelopes.len(), 2);
     let state = chat_state(store, chat.clone())?;
@@ -443,6 +459,7 @@ fn conflicts_and_invalid_transitions_leave_state_and_journal_unchanged(
         chat: chat.clone(),
         action: start("turn-1")?,
         origin: None,
+        legacy_default_selection: Some(default_selection()),
     })?;
     let before_sequence = store.server_sequence()?;
     let before_state = serde_json::to_value(chat_state(store, chat.clone())?)?;
@@ -451,11 +468,12 @@ fn conflicts_and_invalid_transitions_leave_state_and_journal_unchanged(
             chat: chat.clone(),
             action: start("turn-2")?,
             origin: None,
+            legacy_default_selection: Some(default_selection()),
         }),
         Err(StoreError::Conflict(StoreConflict::ActiveTurn(_)))
     ));
     assert!(matches!(
-        store.append_text(&chat, "wrong-turn", "ignored"),
+        store.append_text(&chat, "wrong-turn", "response-turn-1", "ignored"),
         Err(StoreError::Conflict(StoreConflict::TurnMismatch { .. }))
     ));
     assert!(matches!(
@@ -508,7 +526,9 @@ fn conflicts_and_invalid_transitions_leave_state_and_journal_unchanged(
         }),
         Err(StoreError::Conflict(StoreConflict::InvalidToolState { .. }))
     ));
-    assert!(store.append_text(&chat, "turn-1", "").is_err());
+    assert!(store
+        .append_text(&chat, "turn-1", "response-turn-1", "")
+        .is_err());
     assert_eq!(store.server_sequence()?, after_tool_sequence);
     assert_ne!(before_sequence, after_tool_sequence);
     assert_ne!(
@@ -538,6 +558,7 @@ fn persisted_catalogue_promotes_blocked_and_error_chats_over_a_latest_idle_defau
         chat: blocked_chat.clone(),
         action: start("blocked-turn")?,
         origin: None,
+        legacy_default_selection: Some(default_selection()),
     })?;
     store.start_tool(
         &blocked_chat,
@@ -591,6 +612,7 @@ fn persisted_catalogue_promotes_blocked_and_error_chats_over_a_latest_idle_defau
         chat: error_chat.clone(),
         action: start("error-turn")?,
         origin: None,
+        legacy_default_selection: Some(default_selection()),
     })?;
     store.finish_turn(FinishTurn::Error {
         chat: error_chat.clone(),
@@ -606,6 +628,13 @@ fn persisted_catalogue_promotes_blocked_and_error_chats_over_a_latest_idle_defau
     let latest_idle = chat_state(store, error_idle_chat)?;
     let error = chat_state(store, error_chat)?;
     assert_eq!(error.status, SessionStatus::Error.bits());
+    assert!(matches!(
+        error
+            .turns
+            .last()
+            .and_then(|turn| turn.response_parts.last()),
+        Some(ResponsePart::Error(_))
+    ));
     assert_eq!(store.session_summary(&error_session)?.status, error.status);
     assert_eq!(
         store.session_summary(&error_session)?.modified_at,
@@ -666,6 +695,7 @@ fn restart_recovers_active_turn_and_terminalizes_tools() -> Result<(), Box<dyn s
         chat: chat.clone(),
         action: start("interrupted")?,
         origin: None,
+        legacy_default_selection: Some(default_selection()),
     })?;
     fixture.store().start_tool(
         &chat,
@@ -724,6 +754,7 @@ fn exact_approvals_survive_reopen_without_honoring_legacy_grants(
         chat: chat.clone(),
         action: start("approval-turn")?,
         origin: None,
+        legacy_default_selection: Some(default_selection()),
     })?;
     fixture.store().start_tool(
         &chat,
@@ -762,10 +793,12 @@ fn completed_turn_history_is_limited_to_256_entries() -> Result<(), Box<dyn std:
             chat: chat.clone(),
             action: start(&turn_id)?,
             origin: None,
+            legacy_default_selection: Some(default_selection()),
         })?;
         store.finish_turn(FinishTurn::Complete {
             chat: chat.clone(),
             turn_id,
+            model_cursor: None,
         })?;
     }
     let state = chat_state(store, chat)?;

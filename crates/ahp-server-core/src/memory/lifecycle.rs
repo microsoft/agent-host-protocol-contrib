@@ -1,7 +1,8 @@
 //! Atomic session and chat catalogue transitions.
 
 use ahp_types::actions::{
-    RootActiveSessionsChangedAction, SessionChatAddedAction, SessionReadyAction, StateAction,
+    RootActiveSessionsChangedAction, SessionChatAddedAction, SessionConfigChangedAction,
+    SessionReadyAction, StateAction,
 };
 use ahp_types::common::ROOT_RESOURCE_URI;
 
@@ -9,7 +10,7 @@ use super::state::{now, Chat, Session};
 use super::{Draft, MemoryHostStore};
 use crate::store::{
     CommittedTransition, CreateChat, CreateSession, CreatedSession, DisposedSession,
-    MarkSessionReady, StoreConflict, StoreError,
+    MarkSessionReady, StoreConflict, StoreError, UpdateSessionConfig,
 };
 
 pub(super) fn create_session(
@@ -24,11 +25,12 @@ pub(super) fn create_session(
             return Err(StoreConflict::ChatExists(request.default_chat).into());
         }
         let timestamp = now();
-        let chat = Chat::new(
+        let mut chat = Chat::new(
             request.default_chat.clone(),
             request.session.clone(),
             timestamp.clone(),
         );
+        chat.working_directories = Some(vec![request.workspace.clone()]);
         let summary = data.chat_summary(&chat);
         data.chats.insert(chat.uri.clone(), chat);
         data.sessions.insert(
@@ -38,6 +40,7 @@ pub(super) fn create_session(
                 request.provider,
                 request.workspace.clone(),
                 timestamp,
+                request.model_selection,
             ),
         );
         data.session_mut(&request.session)?
@@ -64,6 +67,26 @@ pub(super) fn create_session(
                     None,
                 ),
             ],
+        ))
+    })
+}
+
+pub(super) fn update_session_config(
+    store: &MemoryHostStore,
+    request: UpdateSessionConfig,
+) -> Result<CommittedTransition<()>, StoreError> {
+    store.transact(move |data| {
+        data.session_mut(&request.session)?.model_selection = Some(request.model_selection.clone());
+        Ok((
+            (),
+            vec![Draft::action(
+                request.session,
+                StateAction::SessionConfigChanged(SessionConfigChangedAction {
+                    config: crate::ModelCatalog::session_config_values(&request.model_selection),
+                    replace: Some(true),
+                }),
+                request.origin,
+            )],
         ))
     })
 }
@@ -96,7 +119,8 @@ pub(super) fn create_chat(
         if !data.session(&request.session)?.ready {
             return Err(StoreConflict::SessionNotReady(request.session).into());
         }
-        let chat = Chat::new(request.chat.clone(), request.session.clone(), now());
+        let mut chat = Chat::new(request.chat.clone(), request.session.clone(), now());
+        chat.working_directories = Some(vec![data.session(&request.session)?.workspace.clone()]);
         let summary = data.chat_summary(&chat);
         data.chats.insert(chat.uri.clone(), chat);
         data.session_mut(&request.session)?.chats.push(request.chat);
@@ -124,19 +148,30 @@ pub(super) fn dispose_session(
         for chat in &session_state.chats {
             data.chats.remove(chat);
         }
+        let mut drafts = session_state
+            .chats
+            .iter()
+            .map(|chat| {
+                Draft::action(
+                    session.clone(),
+                    StateAction::SessionChatRemoved(ahp_types::actions::SessionChatRemovedAction {
+                        chat: chat.clone(),
+                    }),
+                    None,
+                )
+            })
+            .collect::<Vec<_>>();
+        drafts.push(Draft::action(
+            ROOT_RESOURCE_URI.into(),
+            StateAction::RootActiveSessionsChanged(RootActiveSessionsChangedAction {
+                active_sessions: i64::try_from(data.sessions.len()).unwrap_or(i64::MAX),
+            }),
+            None,
+        ));
         let value = DisposedSession {
             session: session.clone(),
             chats: session_state.chats,
         };
-        Ok((
-            value,
-            vec![Draft::action(
-                ROOT_RESOURCE_URI.into(),
-                StateAction::RootActiveSessionsChanged(RootActiveSessionsChangedAction {
-                    active_sessions: i64::try_from(data.sessions.len()).unwrap_or(i64::MAX),
-                }),
-                None,
-            )],
-        ))
+        Ok((value, drafts))
     })
 }

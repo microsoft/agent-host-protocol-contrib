@@ -1,23 +1,37 @@
 //! Model rounds and stream consumption.
 
 use std::collections::{BTreeMap, HashSet};
+use std::str::FromStr;
 
-use ahp_types::state::ErrorInfo;
+use ahp_types::state::{ErrorInfo, MarkdownResponsePart, ModelSelection, ResponsePart};
 use futures_util::StreamExt;
-use openai_agent_model::{ModelError, ModelMessage, ModelRequest, ModelStreamEvent, ModelToolCall};
+use openai_agent_model::{
+    ModelError, ModelMessage, ModelRequest, ModelSelection as OpenAiModelSelection,
+    ModelStreamEvent, ModelToolCall, ReasoningEffort,
+};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    cancelled, split_scalars,
-    tool::{append_text, append_tool_delta, execute_tool, start_tool},
+    cancelled,
+    history::model_messages_with_attachments,
+    split_scalars,
+    tool::{append_response_part, append_text, append_tool_delta, execute_tool, start_tool},
     TurnFailure, TurnOutcome, MAX_TOOL_ARGUMENT_BYTES, MAX_TOOL_CALLS_PER_TURN,
 };
 use crate::host::{CoreHost, TurnKey};
 use crate::presentation::ToolPresentation;
 use crate::store::FinishTurn;
 
-pub(crate) async fn run_turn(
+pub(crate) fn run_turn(
+    host: CoreHost,
+    started: crate::StartedTurn,
+    cancellation: CancellationToken,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(run_turn_task(host, started, cancellation))
+}
+
+async fn run_turn_task(
     host: CoreHost,
     started: crate::StartedTurn,
     cancellation: CancellationToken,
@@ -25,9 +39,10 @@ pub(crate) async fn run_turn(
     let outcome = run_turn_inner(&host, &started, &cancellation).await;
     if !cancelled(&host, &cancellation) {
         let terminal = match outcome {
-            TurnOutcome::Complete => Some(FinishTurn::Complete {
+            TurnOutcome::Complete { model_cursor } => Some(FinishTurn::Complete {
                 chat: started.chat.clone(),
                 turn_id: started.turn_id.clone(),
+                model_cursor,
             }),
             TurnOutcome::Failed(failure) => Some(FinishTurn::Error {
                 chat: started.chat.clone(),
@@ -49,6 +64,7 @@ pub(crate) async fn run_turn(
             if !cancelled(&host, &cancellation) {
                 if let Ok(transition) = host.inner.store.finish_turn(terminal) {
                     host.fanout(&transition).await;
+                    let _ = super::pending::start_next_queued_locked(&host, &started.chat).await;
                 }
             }
         }
@@ -76,25 +92,75 @@ async fn run_turn_inner(
             )))
         }
     };
-    let mut request = ModelRequest {
-        messages: vec![ModelMessage::User {
-            content: format!(
-                "The effective workspace is {}. Use server tools only within that workspace.\n\n{}",
-                started.workspace, started.message.text
-            ),
-        }],
-        tools: host.inner.profile.model_tools(),
-    };
+    let chain_scope = host.inner.model.response_chain_scope().map(str::to_owned);
+    let (messages, current_message_index) = model_messages_with_attachments(started);
+    let mut tools = host.inner.profile.model_tools();
+    for tool in &started.client_tools {
+        tools.retain(|existing| existing.name != tool.definition.name);
+        tools.push(openai_agent_model::ModelToolDefinition {
+            name: tool.definition.name.clone(),
+            description: tool.definition.description.clone().unwrap_or_default(),
+            input_schema: tool
+                .definition
+                .input_schema
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({ "type": "object" })),
+        });
+    }
+    let mut request = model_request_with_selection(
+        ModelRequest {
+            messages,
+            tools,
+            model_selection: None,
+            response_continuation: None,
+            store_response: chain_scope.is_some(),
+        },
+        &started.model_selection,
+    );
+    if let (Some(scope), Some(cursor)) = (&chain_scope, &started.model_cursor) {
+        let cursor_is_current = started
+            .history
+            .last()
+            .is_some_and(|turn| turn.id == cursor.turn_id);
+        if cursor.scope == *scope && cursor_is_current {
+            request = request
+                .with_response_continuation(cursor.response_id.clone(), current_message_index);
+        }
+    }
     let mut seen_ids = HashSet::new();
     let mut total_calls = 0_usize;
+    let mut next_text_segment = 1_usize;
+    let mut use_initial_text_part = true;
     loop {
-        let reply = match next_reply(host, started, &request, cancellation).await {
+        if let Err(error) =
+            super::pending::deliver_steering(host, started, cancellation, &mut request).await
+        {
+            return TurnOutcome::Failed(TurnFailure::tool(error));
+        }
+        let reply = match next_reply(
+            host,
+            started,
+            &request,
+            cancellation,
+            use_initial_text_part,
+            &mut next_text_segment,
+        )
+        .await
+        {
             Ok(reply) => reply,
             Err(outcome) => return outcome,
         };
         if reply.tool_calls.is_empty() {
-            return TurnOutcome::Complete;
+            let model_cursor = chain_scope.as_ref().and_then(|scope| {
+                reply.response_id.map(|response_id| crate::ModelCursor {
+                    scope: scope.clone(),
+                    response_id,
+                    turn_id: started.turn_id.clone(),
+                })
+            });
+            return TurnOutcome::Complete { model_cursor };
         }
+
         if total_calls.saturating_add(reply.tool_calls.len()) > MAX_TOOL_CALLS_PER_TURN {
             return TurnOutcome::Failed(TurnFailure::tool(
                 "model exceeded the maximum of eight tool calls per turn",
@@ -108,10 +174,13 @@ async fn run_turn_inner(
             }
         }
         total_calls += reply.tool_calls.len();
+        use_initial_text_part = false;
+        let response_id = reply.response_id.clone();
         request.messages.push(ModelMessage::Assistant {
             content: reply.content,
             tool_calls: reply.tool_calls.clone(),
         });
+        let continuation_start = request.messages.len();
         for call in reply.tool_calls {
             let (tool_call_id, content) =
                 match execute_tool(host, started, &workspace, call, cancellation).await {
@@ -123,7 +192,30 @@ async fn run_turn_inner(
                 content,
             });
         }
+        request.response_continuation =
+            chain_scope
+                .as_ref()
+                .zip(response_id)
+                .map(
+                    |(_, response_id)| openai_agent_model::ResponseContinuation {
+                        previous_response_id: response_id,
+                        input_start: continuation_start,
+                    },
+                );
     }
+}
+
+fn model_request_with_selection(request: ModelRequest, selection: &ModelSelection) -> ModelRequest {
+    let reasoning_effort = selection
+        .config
+        .as_ref()
+        .and_then(|config| config.get("thinkingLevel"))
+        .and_then(Value::as_str)
+        .and_then(|level| ReasoningEffort::from_str(level).ok());
+    request.with_model_selection(OpenAiModelSelection {
+        id: selection.id.clone(),
+        reasoning_effort,
+    })
 }
 
 async fn next_reply(
@@ -131,6 +223,8 @@ async fn next_reply(
     started: &crate::StartedTurn,
     request: &ModelRequest,
     cancellation: &CancellationToken,
+    use_initial_text_part: bool,
+    next_text_segment: &mut usize,
 ) -> Result<openai_agent_model::ModelReply, TurnOutcome> {
     let opening = host.inner.model.stream(request);
     tokio::pin!(opening);
@@ -142,7 +236,9 @@ async fn next_reply(
     };
     let mut text = String::new();
     let mut calls = BTreeMap::<usize, ModelToolCall>::new();
+    let mut response_id = None;
     let mut complete = false;
+    let mut text_part_id = use_initial_text_part.then(|| response_part_id(&started.turn_id, 0));
     loop {
         let next = tokio::select! {
             biased;
@@ -157,9 +253,40 @@ async fn next_reply(
             .map_err(TurnFailure::model)
             .map_err(TurnOutcome::Failed)?
         {
+            ModelStreamEvent::ResponseStarted { id } => {
+                if response_id.replace(id).is_some() {
+                    return Err(TurnOutcome::Failed(TurnFailure::model(
+                        ModelError::InvalidResponse(
+                            "model stream identified its response more than once".into(),
+                        ),
+                    )));
+                }
+            }
             ModelStreamEvent::TextDelta(delta) => {
+                if delta.is_empty() {
+                    continue;
+                }
+                let part_id = match &text_part_id {
+                    Some(part_id) => part_id.clone(),
+                    None => {
+                        let part_id = response_part_id(&started.turn_id, *next_text_segment);
+                        *next_text_segment = next_text_segment.saturating_add(1);
+                        append_response_part(
+                            host,
+                            started,
+                            ResponsePart::Markdown(MarkdownResponsePart {
+                                id: part_id.clone(),
+                                content: String::new(),
+                            }),
+                            cancellation,
+                        )
+                        .await?;
+                        text_part_id = Some(part_id.clone());
+                        part_id
+                    }
+                };
                 for chunk in split_scalars(&delta, host.inner.config.max_delta_scalars) {
-                    append_text(host, started, chunk, cancellation).await?;
+                    append_text(host, started, part_id.clone(), chunk, cancellation).await?;
                 }
                 text.push_str(&delta);
             }
@@ -169,9 +296,11 @@ async fn next_reply(
                         "model repeated a tool call index",
                     )));
                 }
-                let presentation = ToolPresentation::new(id.clone(), name.clone(), String::new())
-                    .map_err(TurnFailure::tool)
-                    .map_err(TurnOutcome::Failed)?;
+                text_part_id = None;
+                let presentation =
+                    ToolPresentation::for_turn(id.clone(), name.clone(), String::new(), started)
+                        .map_err(TurnFailure::tool)
+                        .map_err(TurnOutcome::Failed)?;
                 start_tool(host, started, &presentation, cancellation).await?;
                 calls.insert(
                     index,
@@ -182,6 +311,7 @@ async fn next_reply(
                     },
                 );
             }
+
             ModelStreamEvent::ToolCallArgumentsDelta { index, delta } => {
                 let Some(call) = calls.get_mut(&index) else {
                     return Err(TurnOutcome::Failed(TurnFailure::tool(
@@ -194,10 +324,14 @@ async fn next_reply(
                     )));
                 }
                 call.arguments.push_str(&delta);
-                let presentation =
-                    ToolPresentation::new(call.id.clone(), call.name.clone(), String::new())
-                        .map_err(TurnFailure::tool)
-                        .map_err(TurnOutcome::Failed)?;
+                let presentation = ToolPresentation::for_turn(
+                    call.id.clone(),
+                    call.name.clone(),
+                    String::new(),
+                    started,
+                )
+                .map_err(TurnFailure::tool)
+                .map_err(TurnOutcome::Failed)?;
                 append_tool_delta(host, started, &presentation, delta, cancellation).await?;
             }
             ModelStreamEvent::Completed => {
@@ -223,5 +357,14 @@ async fn next_reply(
     Ok(openai_agent_model::ModelReply {
         content: (!text.is_empty()).then_some(text),
         tool_calls: calls.into_values().collect(),
+        response_id,
     })
+}
+
+fn response_part_id(turn_id: &str, segment: usize) -> String {
+    if segment == 0 {
+        format!("response-{turn_id}")
+    } else {
+        format!("response-{turn_id}-{segment}")
+    }
 }

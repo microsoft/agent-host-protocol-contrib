@@ -6,10 +6,12 @@
 #![forbid(unsafe_code)]
 
 mod approvals;
+mod catalog;
 mod db;
 mod queries;
 mod recovery;
 mod replay;
+mod session_state;
 mod sessions;
 mod tables;
 mod transition;
@@ -21,9 +23,9 @@ use std::sync::Mutex;
 use crate::db::backend;
 use crate::replay::{Draft, TransitionWork};
 use ahp_server_core::{
-    ActionReplay, CommittedTransition, CreateChat, CreateSession, CreatedSession, DisposedSession,
-    FinishTurn, HostStore, MarkSessionReady, SnapshotRequest, StartedTurn, StoreConflict,
-    StoreError, ToolCallTransition, TurnStart,
+    ActionReplay, ChangeDraft, CommittedTransition, CreateChat, CreateSession, CreatedSession,
+    DisposedSession, FinishTurn, HostStore, MarkSessionReady, SnapshotRequest, StartedTurn,
+    StoreConflict, StoreError, ToolCallTransition, TurnStart, UpdateSessionConfig,
 };
 use ahp_types::actions::{ActionOrigin, StateAction};
 use ahp_types::common::{Uri, ROOT_RESOURCE_URI};
@@ -51,6 +53,48 @@ impl RedbHostStore {
 }
 
 impl HostStore for RedbHostStore {
+    fn change_client_tool(
+        &self,
+        request: ahp_server_core::ChangeClientTool,
+    ) -> Result<CommittedTransition<()>, StoreError> {
+        self.change_client_tool_transition(request)
+    }
+
+    fn pending_messages(&self, chat: &str) -> Result<ahp_server_core::PendingMessages, StoreError> {
+        self.pending_messages_for(chat)
+    }
+
+    fn change_chat(
+        &self,
+        request: ahp_server_core::ChangeChat,
+    ) -> Result<CommittedTransition<()>, StoreError> {
+        self.change_chat_transition(request)
+    }
+
+    fn change_session(
+        &self,
+        request: ahp_server_core::ChangeSession,
+    ) -> Result<CommittedTransition<()>, StoreError> {
+        self.change_session_transition(request)
+    }
+
+    fn publish_resource_change(
+        &self,
+        channel: Uri,
+        action: ahp_types::actions::ResourceWatchChangedAction,
+    ) -> Result<CommittedTransition<()>, StoreError> {
+        self.commit_transition(move |_| {
+            Ok(TransitionWork::new(
+                (),
+                vec![Draft::action(
+                    channel,
+                    StateAction::ResourceWatchChanged(action),
+                    None,
+                )],
+            ))
+        })
+    }
+
     fn server_sequence(&self) -> Result<i64, StoreError> {
         let database = self.database()?;
         let read = database.get()?.begin_read().map_err(backend)?;
@@ -77,6 +121,14 @@ impl HostStore for RedbHostStore {
         self.summary_for(session)
     }
 
+    fn model_selection_for_chat(
+        &self,
+        chat: &str,
+        legacy_default_selection: Option<&ahp_types::state::ModelSelection>,
+    ) -> Result<ahp_types::state::ModelSelection, StoreError> {
+        self.model_selection_for_chat(chat, legacy_default_selection)
+    }
+
     fn create_session(
         &self,
         request: CreateSession,
@@ -89,6 +141,17 @@ impl HostStore for RedbHostStore {
         request: MarkSessionReady,
     ) -> Result<CommittedTransition<()>, StoreError> {
         self.mark_session_ready_transition(request)
+    }
+
+    fn update_session_config(
+        &self,
+        request: UpdateSessionConfig,
+    ) -> Result<CommittedTransition<()>, StoreError> {
+        self.update_session_config_transition(request)
+    }
+
+    fn change_draft(&self, request: ChangeDraft) -> Result<CommittedTransition<()>, StoreError> {
+        self.change_draft_transition(request)
     }
 
     fn create_chat(
@@ -112,13 +175,23 @@ impl HostStore for RedbHostStore {
         self.start_turn_transition(request)
     }
 
+    fn append_response_part(
+        &self,
+        chat: &str,
+        turn_id: &str,
+        part: ahp_types::state::ResponsePart,
+    ) -> Result<CommittedTransition<()>, StoreError> {
+        self.append_response_part_transition(chat, turn_id, part)
+    }
+
     fn append_text(
         &self,
         chat: &str,
         turn_id: &str,
+        part_id: &str,
         chunk: &str,
     ) -> Result<CommittedTransition<()>, StoreError> {
-        self.append_text_transition(chat, turn_id, chunk)
+        self.append_text_transition(chat, turn_id, part_id, chunk)
     }
 
     fn start_tool(
@@ -186,5 +259,11 @@ impl HostStore for RedbHostStore {
     }
 }
 
+#[cfg(test)]
+mod context_tools_tests;
+#[cfg(test)]
+mod model_config_tests;
+#[cfg(test)]
+mod session_state_tests;
 #[cfg(test)]
 mod tests;

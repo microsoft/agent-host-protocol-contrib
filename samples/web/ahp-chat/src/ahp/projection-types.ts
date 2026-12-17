@@ -6,6 +6,8 @@ import {
   type ToolCallConfirmationReason,
 } from "@microsoft/agent-host-protocol"
 
+import type { ModelSelectionView } from "./model-config"
+
 export interface ToolConfirmationOptionView {
   id: string
   label: string
@@ -65,6 +67,12 @@ export interface ToolCallPartView {
   tool: ToolCallView
 }
 
+export interface ErrorPartView {
+  kind: ResponsePartKind.Error
+  message: string
+  resumable: boolean
+}
+
 export type ConversationPartView =
   | MarkdownPartView
   | ReasoningPartView
@@ -72,14 +80,15 @@ export type ConversationPartView =
   | ContentReferencePartView
   | InputRequestPartView
   | ToolCallPartView
+  | ErrorPartView
 
 export interface ConversationTurn {
   id: string
   userText: string
+  model?: ModelSelectionView
   assistantText: string
   responseParts: readonly ConversationPartView[]
   state: "complete" | "cancelled" | "error" | "streaming"
-  error?: string
 }
 
 export function freezeView<T>(value: T): T {

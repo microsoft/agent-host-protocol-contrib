@@ -27,10 +27,19 @@ The redb crate only owns durable records, journal, recovery, and approvals.
 The model and workspace crates are independent helpers. This direction keeps
 the core usable with another transport or durable store.
 
+Starting a turn atomically returns the completed turns that preceded it. The
+core projects their user messages and ordered markdown response parts into the
+portable OpenAI request before appending the current workspace-qualified user
+message. Production OpenAI Responses mode also persists the last successful
+response ID per chat and normally sends only the new input with
+`previous_response_id`; the complete message list remains available for Chat
+Completions fallback. Because redb supplies both forms after restart, model
+context follows the durable AHP chat rather than the lifetime of a host process.
+
 Static files are intentionally absent from the reusable crates: serving the
 `ahp-chat` build is an advanced-host composition choice, not an AHP
 requirement. `/ahp` is registered before the SPA fallback. A missing
-`dist\index.html` produces setup guidance at `/` while the WebSocket host
+`dist/index.html` produces setup guidance at `/` while the WebSocket host
 continues to run.
 
 The `advanced-workspace-host --demo` command adds one more CLI-only
@@ -132,11 +141,13 @@ and cancellation/timeout terminates its process tree.
 
 ## Deterministic checks
 
-The deterministic fixture owns the immutable `[AHP-TEST v1]` text/error
-contract and `[AHP-TEST v2]` sequential tool-call contract. Exact text and
-chunk expectations belong to that fixture only. The conformance runner uses
-raw WebSocket JSON-RPC and keeps real-model checks semantic unless
-`--model-checks` is selected. See the
+The deterministic fixture owns versioned directive contracts, including
+`[AHP-TEST v1]` text/errors, `[AHP-TEST v2]` sequential tool calls, and
+`[AHP-TEST v4]` recall/read-file/write-file behavior. Exact text and chunk
+expectations belong to that fixture only. The YAML-configured TypeScript
+conformance runner uses granular raw WebSocket JSON-RPC probes and skips tests
+for capabilities the host does not advertise. Model-backed probes combine
+natural-language prompts with embedded `[AHP-TEST vN]` directives so they work
+with real models and the fixture; real-model assertions remain semantic. See the
 [fixture](../tools/deterministic-openai/README.md) and
-[conformance runner](../tools/ahp-conformance/README.md) for exact scopes and
-contracts.
+[conformance runner](../tools/ahp-conformance/README.md) for contracts and usage.

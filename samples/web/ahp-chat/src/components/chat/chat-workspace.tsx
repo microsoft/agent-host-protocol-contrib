@@ -1,5 +1,6 @@
 import { CircleAlert, MessageSquarePlus, PlugZap, Unplug } from "lucide-react"
 
+import { modelSelectionFromConfig } from "@/ahp/model-config"
 import type { AhpService } from "@/ahp/service"
 import type { AppSnapshot } from "@/ahp/store"
 import { formatWorkspace } from "@/ahp/workspace"
@@ -109,7 +110,10 @@ export function ChatWorkspace({ service, snapshot }: ChatWorkspaceProps) {
           <Composer
             chat={snapshot.selectedChat}
             connected={connected}
-            onSend={(text) => service.sendPrompt(text)}
+            models={snapshot.models}
+            sessionModel={modelSelectionFromConfig(session?.config?.values)}
+            onDraftChange={(draft, expectedTurnId) => service.updateDraft(draft, expectedTurnId)}
+            onSend={(draft) => service.sendPrompt(draft)}
             onCancel={() => service.cancelActiveTurn()}
           />
         </section>

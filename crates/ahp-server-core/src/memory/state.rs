@@ -7,12 +7,15 @@ use std::collections::{BTreeMap, HashSet};
 
 use ahp_types::actions::ActionEnvelope;
 use ahp_types::common::Uri;
-use ahp_types::state::{ErrorInfo, Message, ResponsePart, ToolCallState, TurnState};
+use ahp_types::state::{
+    ErrorInfo, ErrorResponsePart, Message, ResponsePart, ToolCallState, Turn, TurnState,
+};
 use chrono::{SecondsFormat, Utc};
 use workspace_agent_tools::ExactCommandApproval;
 
 use super::{Draft, REPLAY_LIMIT};
 use crate::store::{StoreConflict, StoreError};
+use crate::ModelCursor;
 
 #[derive(Clone)]
 pub(super) struct Data {
@@ -39,22 +42,38 @@ impl Default for Data {
 
 #[derive(Clone)]
 pub(super) struct Session {
+    pub(super) title: String,
+    pub(super) status_flags: u32,
+    pub(super) active_clients: Vec<ahp_types::state::SessionActiveClient>,
+    pub(super) input_needed: Vec<ahp_types::state::SessionInputRequest>,
     pub(super) uri: Uri,
     pub(super) provider: String,
     pub(super) workspace: Uri,
     pub(super) created_at: String,
     pub(super) ready: bool,
+    pub(super) model_selection: Option<ahp_types::state::ModelSelection>,
     pub(super) chats: Vec<Uri>,
 }
 
 impl Session {
-    pub(super) fn new(uri: Uri, provider: String, workspace: Uri, created_at: String) -> Self {
+    pub(super) fn new(
+        uri: Uri,
+        provider: String,
+        workspace: Uri,
+        created_at: String,
+        model_selection: Option<ahp_types::state::ModelSelection>,
+    ) -> Self {
         Self {
             uri,
             provider,
             workspace,
             created_at,
             ready: false,
+            title: "New OpenAI-compatible session".into(),
+            status_flags: 0,
+            active_clients: Vec::new(),
+            input_needed: Vec::new(),
+            model_selection,
             chats: Vec::new(),
         }
     }
@@ -66,7 +85,14 @@ pub(super) struct Chat {
     pub(super) session: Uri,
     pub(super) modified_at: String,
     pub(super) turns: Vec<StoredTurn>,
+    pub(super) materialized_attachments: BTreeMap<String, Vec<Turn>>,
     pub(super) active: Option<Active>,
+    pub(super) draft: Option<Message>,
+    pub(super) model_cursor: Option<ModelCursor>,
+    pub(super) pending: crate::PendingMessages,
+    pub(super) status_reset: bool,
+    pub(super) status_flags: u32,
+    pub(super) working_directories: Option<Vec<Uri>>,
 }
 
 impl Chat {
@@ -76,7 +102,14 @@ impl Chat {
             session,
             modified_at: timestamp,
             turns: Vec::new(),
+            materialized_attachments: BTreeMap::new(),
             active: None,
+            draft: None,
+            model_cursor: None,
+            pending: crate::PendingMessages::default(),
+            status_reset: false,
+            status_flags: 0,
+            working_directories: None,
         }
     }
 }
@@ -114,6 +147,32 @@ pub(super) struct StoredTurn {
     pub(super) response_parts: Vec<ResponsePart>,
     pub(super) state: TurnState,
     pub(super) error: Option<ErrorInfo>,
+}
+
+impl StoredTurn {
+    pub(super) fn snapshot(&self) -> Turn {
+        let mut response_parts = self.response_parts.clone();
+        if !response_parts
+            .iter()
+            .any(|part| matches!(part, ResponsePart::Error(_)))
+        {
+            if let Some(error) = &self.error {
+                response_parts.push(ResponsePart::Error(ErrorResponsePart {
+                    error: error.clone(),
+                    resumable: None,
+                }));
+            }
+        }
+        Turn {
+            id: self.id.clone(),
+            started_at: Some(self.started_at.clone()),
+            duration: Some(self.duration),
+            message: self.message.clone(),
+            response_parts,
+            usage: None,
+            state: self.state,
+        }
+    }
 }
 
 impl Data {

@@ -21,6 +21,7 @@ import {
   type SessionListItem,
 } from "./projection"
 import { freezeView } from "./projection-types"
+import { projectModels, type ModelView } from "./model-config"
 
 export type ConnectionPhase = "disconnected" | "connecting" | "initializing" | "connected" | "reconnecting" | "error"
 
@@ -34,6 +35,7 @@ export interface ConnectionView {
 
 export interface AppSnapshot {
   connection: ConnectionView
+  models: readonly ModelView[]
   sessions: readonly SessionListItem[]
   selectedSession?: SelectedSessionView
   selectedChat?: ChatView
@@ -161,6 +163,7 @@ export class AhpStore {
     const chatView = chat ? projectChat(chat) : undefined
     return freezeView({
       connection: { ...this.connection },
+      models: projectModels(this.mirror.root),
       sessions: projectSessionList(this.summaries.values()),
       selectedSession: sessionView,
       selectedChat: chatView,

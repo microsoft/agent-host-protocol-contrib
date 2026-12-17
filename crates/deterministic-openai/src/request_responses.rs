@@ -6,8 +6,8 @@ use serde_json::{Map, Value};
 
 use super::contract::{code, ContractError};
 use super::request::{
-    item_object, non_empty_string, parse_tools, request_object, required_array, required_string,
-    FixtureRequest, RequestMessage, ToolResult,
+    item_object, non_empty_string, parse_tools, reasoning_effort, request_object, required_array,
+    required_string, FixtureRequest, RequestMessage, ToolDefinition, ToolResult,
 };
 
 pub(super) fn parse(value: Value) -> Result<FixtureRequest, ContractError> {
@@ -23,7 +23,27 @@ pub(super) fn parse(value: Value) -> Result<FixtureRequest, ContractError> {
         object,
         messages,
         parse_tools(object.get("tools"), tool_name)?,
+        parse_reasoning_effort(object)?,
     )
+}
+
+fn parse_reasoning_effort(object: &Map<String, Value>) -> Result<Option<String>, ContractError> {
+    let Some(reasoning) = object.get("reasoning") else {
+        return Ok(None);
+    };
+    let reasoning = reasoning.as_object().ok_or_else(|| {
+        ContractError::new(
+            code::INVALID_REQUEST,
+            "reasoning must be an object when supplied",
+        )
+    })?;
+    let effort = reasoning.get("effort").ok_or_else(|| {
+        ContractError::new(
+            code::INVALID_REQUEST,
+            "reasoning.effort is required when reasoning is supplied",
+        )
+    })?;
+    reasoning_effort(effort, "reasoning.effort").map(Some)
 }
 
 fn parse_item(
@@ -53,23 +73,39 @@ fn parse_item(
                     format!("input[{index}].call_id has no preceding pending function call"),
                 ));
             }
-            required_string(object, "output", &format!("input[{index}].output"))?;
-            Ok(RequestMessage::Tool(ToolResult { tool_call_id: id }))
+            let content =
+                required_string(object, "output", &format!("input[{index}].output"))?.to_owned();
+            Ok(RequestMessage::Tool(ToolResult {
+                tool_call_id: id,
+                content,
+            }))
         }
-        Some(_) => Ok(RequestMessage::Other),
+        Some(_) => Ok(object
+            .get("content")
+            .and_then(Value::as_str)
+            .map_or(RequestMessage::Other, |content| {
+                RequestMessage::Context(content.to_owned())
+            })),
         None => match required_string(object, "role", &format!("input[{index}].role"))? {
             "user" => Ok(RequestMessage::User(
                 required_string(object, "content", &format!("input[{index}].content"))?.to_owned(),
             )),
-            "assistant" => {
-                required_string(object, "content", &format!("input[{index}].content"))?;
-                Ok(RequestMessage::Other)
-            }
-            _ => Ok(RequestMessage::Other),
+            "assistant" => Ok(RequestMessage::Assistant(
+                required_string(object, "content", &format!("input[{index}].content"))?.to_owned(),
+            )),
+            _ => Ok(object
+                .get("content")
+                .and_then(Value::as_str)
+                .map_or(RequestMessage::Other, |content| {
+                    RequestMessage::Context(content.to_owned())
+                })),
         },
     }
 }
 
-fn tool_name(object: &Map<String, Value>, path: &str) -> Result<String, ContractError> {
-    non_empty_string(object, "name", &format!("{path}.name"))
+fn tool_name(object: &Map<String, Value>, path: &str) -> Result<ToolDefinition, ContractError> {
+    Ok(ToolDefinition {
+        name: non_empty_string(object, "name", &format!("{path}.name"))?,
+        parameters: object.get("parameters").cloned().unwrap_or(Value::Null),
+    })
 }
