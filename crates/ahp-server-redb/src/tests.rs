@@ -1,3 +1,5 @@
+mod catalog;
+
 use std::path::PathBuf;
 
 use ahp_server_core::{
@@ -27,9 +29,7 @@ struct TestStore {
 
 impl TestStore {
     fn new() -> Result<Self, RedbStoreError> {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join(format!("ahp-server-redb-{}.redb", Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("ahp-server-redb-{}.redb", Uuid::new_v4()));
         Ok(Self {
             store: RedbHostStore::open(&path)?,
             path,
@@ -355,7 +355,13 @@ fn catalogue_transitions_are_journaled_and_snapshots_are_typed(
         disposed.value.chats,
         vec![chat, "ahp-chat:/catalogue-extra".into()]
     );
-    assert_eq!(disposed.envelopes.len(), 1);
+    assert_eq!(disposed.envelopes.len(), 3);
+    for (event, chat) in disposed.envelopes.iter().zip(&disposed.value.chats) {
+        assert_eq!(event.channel, session);
+        assert!(
+            matches!(&event.action, StateAction::SessionChatRemoved(action) if action.chat == *chat)
+        );
+    }
     assert!(matches!(
         store.snapshot(SnapshotRequest {
             channel: session,
