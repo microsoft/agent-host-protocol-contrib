@@ -198,7 +198,7 @@ Apply it once; if the repository already has equivalent rules, update those
 instead of creating duplicates. The Azure DevOps npm publishing pipelines remain
 manual-only and are separate from these merge checks.
 
-For an end-to-end local stack with Node 24.23+ (no build step), run:
+For an end-to-end local stack with Node 24.x (24.23.0 or later) and npm 11.21.3 (no build step), run:
 
 ```bash
 cd tools/ahp-conformance
