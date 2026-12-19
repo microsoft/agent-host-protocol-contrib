@@ -17,7 +17,7 @@ extends:
     npmPackages:
       - name: agent-host-protocol-cli
         workingDirectory: tools/ahp-cli
-        nodeVersion: 22.x
+        nodeVersion: 24.23.x
         ghCreateTag: false
         ghTagPrefix: cli/v
         tag: latest
@@ -63,8 +63,7 @@ extends:
         testPlatforms:
           - name: Linux
             nodeVersions:
-              - 22.x
-              - 24.x
+              - 24.23.x
 
         testSteps:
           - script: npm ci

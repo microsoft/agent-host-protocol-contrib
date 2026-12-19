@@ -134,12 +134,12 @@ ahp describe
 ahp-conformance --init
 ```
 
-The CLI requires Node 22+; conformance requires Node 24+.
+Both tools require Node 24.23+ and npm 11.21.3.
 See [RELEASING.md](RELEASING.md) for the Azure DevOps publishing pipelines.
 
 [`deterministic-openai`](tools/deterministic-openai/README.md) supplies
 versioned text/error and tool fixtures, including v4 recall/read-file/write-file
-directives. The Node 24+ TypeScript
+directives. The Node 24.23+ TypeScript
 [`ahp-conformance`](tools/ahp-conformance/README.md) CLI runs granular black-box
 WebSocket JSON-RPC probes across Transport & lifecycle, Root & sessions,
 Chats & turns, Resources, Tools & permissions, and Authentication. Tests for
@@ -174,8 +174,8 @@ also produce the check required for merging.
 | Job | Checks |
 | --- | --- |
 | Rust | rustfmt, Clippy with warnings denied, compilation of all targets/features, workspace and documentation tests. |
-| Web sample | Existing Oxlint rules, Vitest tests, TypeScript compilation, and Vite production build on Node 24. |
-| TypeScript tools | Typechecks, builds, tests, and installed npm-artifact checks; CLI on Node 22/24 and conformance on Node 24. |
+| Web sample | Existing Oxlint rules, Vitest tests, TypeScript compilation, and Vite production build on Node 24.23. |
+| TypeScript tools | Typechecks, builds, tests, and installed npm-artifact checks on Node 24.23. |
 | Plugin metadata | Valid JSON manifest and a `SKILL.md` entrypoint for every skill. |
 
 The final **Required CI** job runs even when another job fails. It succeeds only
@@ -198,11 +198,11 @@ Apply it once; if the repository already has equivalent rules, update those
 instead of creating duplicates. The Azure DevOps npm publishing pipelines remain
 manual-only and are separate from these merge checks.
 
-For an end-to-end local stack with Node 24+ (no build step), run:
+For an end-to-end local stack with Node 24.23+ (no build step), run:
 
 ```bash
 cd tools/ahp-conformance
-npm install
+npm ci
 node src/cli.ts examples/advanced-workspace-host.yml
 ```
 

@@ -4,7 +4,7 @@ A black-box [Agent Host Protocol](https://microsoft.github.io/agent-host-protoco
 conformance CLI. It discovers the host's advertised agent/model and capabilities,
 then exercises transport, sessions, chats, resources, tools, authentication,
 terminals, automations, and telemetry.
-Node **24+** is required. Development runs TypeScript directly; the npm package
+Node **24.23+** is required. Development runs TypeScript directly; the npm package
 ships compiled JavaScript and the HTML reporter assets.
 
 Tests target the **released specification matching the installed SDK**, currently
@@ -35,7 +35,7 @@ From a checkout (no build step required):
 
 ```sh
 cd tools/ahp-conformance
-npm install
+npm ci
 node src/cli.ts --init
 # Edit ahp-conformance.yml: set target.url to your host's AHP WebSocket endpoint.
 node src/cli.ts

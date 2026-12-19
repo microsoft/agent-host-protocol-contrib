@@ -17,7 +17,7 @@ extends:
     npmPackages:
       - name: agent-host-protocol-conformance
         workingDirectory: tools/ahp-conformance
-        nodeVersion: 24.x
+        nodeVersion: 24.23.x
         ghCreateTag: false
         ghTagPrefix: conformance/v
         tag: latest
@@ -63,7 +63,7 @@ extends:
         testPlatforms:
           - name: Linux
             nodeVersions:
-              - 24.x
+              - 24.23.x
 
         testSteps:
           - script: npm ci

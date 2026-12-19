@@ -3,6 +3,21 @@
   "version": "0.0.1",
   "description": "Agent-friendly CLI for inspecting and controlling Agent Host Protocol hosts.",
   "type": "module",
+  "packageManager": "npm@11.21.3",
+  "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": "^24.23.0"
+    },
+    "packageManager": {
+      "name": "npm",
+      "version": "^11.21.3"
+    }
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "fsevents@2.3.3": true
+  },
   "license": "MIT",
   "author": "Microsoft Corporation",
   "homepage": "https://microsoft.github.io/agent-host-protocol/",
@@ -16,7 +31,7 @@
   },
   "keywords": ["ahp", "agent", "cli", "protocol", "json-rpc", "websocket"],
   "engines": {
-    "node": ">=22"
+    "node": ">=24.23.0"
   },
   "bin": {
     "ahp": "./dist/main.js"
@@ -26,7 +41,7 @@
     "access": "public"
   },
   "scripts": {
-    "build": "npm run typecheck && esbuild src/main.ts --bundle --external:ws --platform=node --target=node22 --format=esm --outfile=dist/main.js",
+    "build": "npm run typecheck && esbuild src/main.ts --bundle --external:ws --platform=node --target=node24 --format=esm --outfile=dist/main.js",
     "typecheck": "tsc -p tsconfig.json",
     "pretest": "npm run build",
     "test": "node --test --import tsx test/*.test.ts",

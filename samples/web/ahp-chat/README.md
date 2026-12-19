@@ -9,15 +9,17 @@ automations, and attachments are not.
 
 ## Run locally
 
+Use Node 24.23.0 and npm 11.21.3.
+
 ```powershell
 Set-Location samples/web/ahp-chat
-npm install
+npm ci
 npm run dev
 ```
 
 ```bash
 cd samples/web/ahp-chat
-npm install
+npm ci
 npm run dev
 ```
 

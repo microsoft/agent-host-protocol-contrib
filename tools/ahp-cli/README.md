@@ -2,7 +2,7 @@
 
 An agent-friendly, non-interactive CLI for the
 [Agent Host Protocol (AHP)](https://microsoft.github.io/agent-host-protocol/).
-The `ahp` executable requires Node 22 or later.
+The `ahp` executable requires Node 24.23 or later.
 
 This is a separate npm package, versioned and published independently from
 [`@microsoft/agent-host-protocol`](https://www.npmjs.com/package/@microsoft/agent-host-protocol).
