@@ -117,11 +117,11 @@ For a real model or a generally compatible host:
 
 ## Validate in layers
 
-Use Node 24+; no build step is needed:
+Use Node 24.x starting at 24.23.0 and npm 11.21.3; no build step is needed:
 
 ```bash
 cd tools/ahp-conformance
-npm install
+npm ci
 node src/cli.ts --init
 node src/cli.ts ahp-conformance.yml --list
 node src/cli.ts ahp-conformance.yml --filter '<glob>'

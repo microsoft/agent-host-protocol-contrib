@@ -25,7 +25,7 @@ is stored in this repository.
 1. In the relevant tool directory, update `version` in `package.json`, run
    `npm install --package-lock-only`, and add a matching `## [X.Y.Z]` release
    heading to `CHANGELOG.md`.
-2. With Node 22+ for the CLI or Node 24+ for conformance, validate the package:
+2. With Node 24.23+ and npm 11.21.3, validate either package:
 
    ```sh
    npm ci
