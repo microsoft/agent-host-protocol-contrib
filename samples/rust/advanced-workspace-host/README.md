@@ -250,11 +250,11 @@ cargo test -p advanced-workspace-host
 
 Then run the TypeScript black-box
 [conformance runner](../../../tools/ahp-conformance/README.md) from the repository
-root with Node 24+ (no build step):
+root with Node 24.x starting at 24.23.0 and npm 11.21.3 (no build step):
 
 ```bash
 cd tools/ahp-conformance
-npm install
+npm ci
 node src/cli.ts examples/advanced-workspace-host.yml
 ```
 
